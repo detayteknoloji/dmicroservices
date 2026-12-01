@@ -1,0 +1,7 @@
+services:
+  rabbit:
+    image: rabbitmq:3-management-alpine
+    hostname: rabbit
+    environment:
+      RABBITMQ_DEFAULT_USER: it-rabbit
+      RABBITMQ_DEFAULT_PASS: it-rabbit

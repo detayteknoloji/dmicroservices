@@ -59,9 +59,51 @@ namespace DMicroservices.RabbitMq.Consumer
         /// bu consumer tekrar initialize edilebilir mi?
         /// </summary>
         private bool _dontReinitialize = false;
-        private bool _isShutdowning = false;
+        private volatile bool _isShutdowning = false;
+
+        /// <summary>
+        /// Kapatması en son başlatılan ya da bilerek durdurulan consumer. Aynı consumer'dan sonradan gelen kapanış sinyali yok sayılır.
+        /// </summary>
+        private volatile EventingBasicConsumer _shutdownConsumer;
 
         private IModel _rabbitMqChannel;
+
+        /// <summary>
+        /// Callbackin o an çalışan mesaj sayısı. Kapanan kanalın callbacki dönmeden consumer yeniden başlatılmaz.
+        /// </summary>
+        private int _inFlightCount;
+
+        /// <summary>
+        /// Teslim edilen mesaj: teslim eden kanal, DeliveryTag ve mesajın durumu.
+        /// </summary>
+        private sealed class Delivery
+        {
+            public IModel Channel;
+            public ulong DeliveryTag;
+
+            /// <summary>
+            /// Mesajın callbacki döndü mü?
+            /// </summary>
+            public volatile bool CallbackCompleted;
+
+            private int _settled;
+
+            /// <summary>
+            /// Mesaj acklendi ya da nacklendi mi?
+            /// </summary>
+            public bool Settled => Volatile.Read(ref _settled) == 1;
+
+            /// <summary>
+            /// Mesajı acklenmiş ya da nacklenmiş olarak işaretler; aynı mesaja ack ve nack'ten yalnız biri gitsin diye tek seferliktir.
+            /// Mesaj daha önce işaretlendiyse false döner.
+            /// </summary>
+            public bool TrySettle() => Interlocked.CompareExchange(ref _settled, 1, 0) == 0;
+        }
+
+        /// <summary>
+        /// Callback'i çalışan mesaj. Callback içinden başlatılan task'lara ve await sonrasına da akar.
+        /// </summary>
+        private readonly AsyncLocal<Delivery> _delivery = new AsyncLocal<Delivery>();
 
         private readonly object _stateChangeLockObject = new object();
         private readonly object _shutdownChangeLockObject = new object();
@@ -79,63 +121,79 @@ namespace DMicroservices.RabbitMq.Consumer
         }
 
 
-        private void RabbitMqChannelShutdown()
+        private void RabbitMqChannelShutdown(EventingBasicConsumer signalConsumer)
         {
             if (_isShutdowning)
                 return;
             lock (_shutdownChangeLockObject)
             {
-                _isShutdowning = true;
-                ElasticLogger.Instance.InfoSpecificIndexFormat($"Only RabbitMqChannelShutdown Signal", ConstantString.RABBITMQ_INDEX_FORMAT);
-
-                // IS_RABBIT_SHUTDOWN_CALL_CANCEL parametresi açıksa ve kuyruk üzerindeki WaitSignalCleanup property'si true ise stepExecution üzerindeki işlem bitmeden veya 120 saniye geçmeden kuyruk öldüğünde, tekrar dinlemeye başlamaz, ya StepBase'nin finally bloğu çalışmalı yada 120 saniye geçmiş olmalıdır.
-                bool invokeCancellationToken =
-                     !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("IS_RABBIT_SHUTDOWN_CALL_CANCEL"))
-                        ? bool.Parse(Environment.GetEnvironmentVariable("IS_RABBIT_SHUTDOWN_CALL_CANCEL"))
-                        : false;
-
-                if (invokeCancellationToken && WaitSignalCleanup)
-                    OnShutdownTriggered();
-
-                try
-                {
-                    if (_eventingBasicConsumer is { IsRunning: true })
-                        _eventingBasicConsumer.OnCancel(_eventingBasicConsumer.ConsumerTags);
-                    _rabbitMqChannel?.Dispose();
-                    _rabbitMqChannel = null;
-                }
-                catch (Exception e)
-                {
-                    ElasticLogger.Instance.ErrorSpecificIndexFormat(e, $"RabbitMqChannelShutdown Signal Error", ConstantString.RABBITMQ_INDEX_FORMAT);
-
-                    //ignored
-                }
-
-                Thread.Sleep(TimeSpan.FromSeconds(10));
-
-                if (invokeCancellationToken && WaitSignalCleanup)
-                {
-                    int waitTimeoutSeconds = 120; // 5 dakika sinyal bekleme süresi
-                    bool isSignalReceived = _shutdownWaitHandle.Wait(TimeSpan.FromSeconds(waitTimeoutSeconds));
-
-                    if (!isSignalReceived)
-                    {
-                        ElasticLogger.Instance.InfoSpecificIndexFormat(
-                            $"RabbitMqChannelShutdown: Signal beklenirken timeout oluştu! {waitTimeoutSeconds} saniye geçti.",
-                            ConstantString.RABBITMQ_INDEX_FORMAT);
-
-                    }
-
-                    // Sinyal alındıysa, resetleyelim çünkü tekrar kullanılacak.
-                    _shutdownWaitHandle.Reset();
-                }
-
-                ConsumerListening = false;
-                if (_dontReinitialize)
+                // Bir kanal kapanışı bu metodu birkaç yerden tetikler (ModelShutdown, ConsumerCancelled).
+                // Güncel olmayan ya da kapatması zaten başlatılmış consumer'dan gelen sinyalde ikinci kapatma yapılmaz.
+                if (signalConsumer != null && (signalConsumer != _eventingBasicConsumer || signalConsumer == _shutdownConsumer))
                     return;
 
-                StartConsume();
-                _isShutdowning = false;
+                // Başlatma hatasının sinyali (null) geldiğinde consumer bu arada başlatılmışsa çalışan consumer kapatılmaz.
+                if (signalConsumer == null && ConsumerListening)
+                    return;
+
+                _isShutdowning = true;
+                EventingBasicConsumer closedConsumer = _eventingBasicConsumer;
+                _shutdownConsumer = closedConsumer;
+                try
+                {
+                    ElasticLogger.Instance.InfoSpecificIndexFormat($"Only RabbitMqChannelShutdown Signal", ConstantString.RABBITMQ_INDEX_FORMAT);
+
+                    // IS_RABBIT_SHUTDOWN_CALL_CANCEL parametresi açıksa ve kuyruk üzerindeki WaitSignalCleanup property'si true ise stepExecution üzerindeki işlem bitmeden veya 120 saniye geçmeden kuyruk öldüğünde, tekrar dinlemeye başlamaz, ya StepBase'nin finally bloğu çalışmalı yada 120 saniye geçmiş olmalıdır.
+                    bool invokeCancellationToken =
+                         !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("IS_RABBIT_SHUTDOWN_CALL_CANCEL"))
+                            ? bool.Parse(Environment.GetEnvironmentVariable("IS_RABBIT_SHUTDOWN_CALL_CANCEL"))
+                            : false;
+
+                    if (invokeCancellationToken && WaitSignalCleanup)
+                        OnShutdownTriggered();
+
+                    try
+                    {
+                        if (_eventingBasicConsumer is { IsRunning: true })
+                            _eventingBasicConsumer.OnCancel(_eventingBasicConsumer.ConsumerTags);
+                        _rabbitMqChannel?.Dispose();
+                        _rabbitMqChannel = null;
+                    }
+                    catch (Exception e)
+                    {
+                        ElasticLogger.Instance.ErrorSpecificIndexFormat(e, $"RabbitMqChannelShutdown Signal Error", ConstantString.RABBITMQ_INDEX_FORMAT);
+
+                        //ignored
+                    }
+
+                    Thread.Sleep(TimeSpan.FromSeconds(10));
+
+                    if (invokeCancellationToken && WaitSignalCleanup)
+                    {
+                        int waitTimeoutSeconds = 120; // 5 dakika sinyal bekleme süresi
+                        bool isSignalReceived = _shutdownWaitHandle.Wait(TimeSpan.FromSeconds(waitTimeoutSeconds));
+
+                        if (!isSignalReceived)
+                        {
+                            ElasticLogger.Instance.InfoSpecificIndexFormat(
+                                $"RabbitMqChannelShutdown: Signal beklenirken timeout oluştu! {waitTimeoutSeconds} saniye geçti.",
+                                ConstantString.RABBITMQ_INDEX_FORMAT);
+
+                        }
+
+                        // Sinyal alındıysa, resetleyelim çünkü tekrar kullanılacak.
+                        _shutdownWaitHandle.Reset();
+                    }
+
+                    // Kapanan kanalın callback'i dönmeden consumer yeniden başlatılmaz; iki mesaj aynı consumer nesnesinde aynı anda işlenmesin.
+                    WaitInFlightDeliveries();
+                }
+                finally
+                {
+                    // Kapatma nasıl biterse bitsin bayrak bırakılır ve yeniden başlatma denenir; bayrak takılı kalırsa sonraki kanal kopmasında consumer bir daha başlamaz.
+                    _isShutdowning = false;
+                    StartConsume(closedConsumer, true);
+                }
             }
         }
 
@@ -150,8 +208,54 @@ namespace DMicroservices.RabbitMq.Consumer
             _shutdownWaitHandle.Set();
         }
 
+        /// <summary>
+        /// Çalışan callback'ler dönene kadar bekler. Bekleme RABBIT_DRAIN_TIMEOUT_SECONDS (varsayılan 120) saniyeyi her aştığında uyarı loglar ve ConsumerAlertNotifier'ı çağırır.
+        /// </summary>
+        private void WaitInFlightDeliveries()
+        {
+            int drainTimeoutSeconds = 120;
+            string drainTimeoutEnv = Environment.GetEnvironmentVariable("RABBIT_DRAIN_TIMEOUT_SECONDS");
+            if (!string.IsNullOrEmpty(drainTimeoutEnv) && int.TryParse(drainTimeoutEnv, out int drainTimeoutParsed) && drainTimeoutParsed > 0)
+                drainTimeoutSeconds = drainTimeoutParsed;
+
+            int drainWaitedSeconds = 0;
+            while (Volatile.Read(ref _inFlightCount) > 0)
+            {
+                Thread.Sleep(TimeSpan.FromSeconds(1));
+                drainWaitedSeconds++;
+
+                if (drainWaitedSeconds % drainTimeoutSeconds == 0 && Volatile.Read(ref _inFlightCount) > 0)
+                {
+                    string drainAlertMessage = $"RabbitMqChannelShutdown: Drain timeout! {drainWaitedSeconds} saniye geçti, in-flight delivery hala bitmedi. Delivery tamamlanmadan kuyruk yeniden dinlenmeyecek! Queue: {_listenQueueName}";
+                    ElasticLogger.Instance.InfoSpecificIndexFormat(drainAlertMessage, ConstantString.RABBITMQ_INDEX_FORMAT);
+
+                    try
+                    {
+                        ConsumerAlertNotifier.DrainTimeoutAlert?.Invoke(_listenQueueName, drainAlertMessage);
+                    }
+                    catch (Exception alertEx)
+                    {
+                        ElasticLogger.Instance.ErrorSpecificIndexFormat(alertEx, $"RabbitMqChannelShutdown: Drain timeout alarmı iletilemedi! Queue: {_listenQueueName}", ConstantString.RABBITMQ_INDEX_FORMAT);
+                    }
+                }
+            }
+        }
+
         private void DocumentConsumerOnReceived(object sender, BasicDeliverEventArgs e)
         {
+            IModel deliveryChannel = ((EventingBasicConsumer)sender).Model;
+
+            // Teslim eden kanal kapandıysa broker mesajı kuyruğa geri koymuştur; mesaj işlenmez, yeni kanaldan tekrar gelir.
+            // Otomatik ack'te mesaj kuyruğa dönmediği için işlenir.
+            if (!AutoAck && !deliveryChannel.IsOpen)
+            {
+                ElasticLogger.Instance.InfoSpecificIndexFormat($"Mesaj işlenmedi: teslim eden kanal kapanmış, mesaj tekrar gelecek. Queue: {_listenQueueName} DeliveryTag: {e.DeliveryTag}", ConstantString.RABBITMQ_INDEX_FORMAT);
+                return;
+            }
+
+            Interlocked.Increment(ref _inFlightCount);
+            var delivery = new Delivery { Channel = deliveryChannel, DeliveryTag = e.DeliveryTag };
+            _delivery.Value = delivery;
             string jsonData = null;
             try
             {
@@ -162,15 +266,55 @@ namespace DMicroservices.RabbitMq.Consumer
             catch (Exception ex)
             {
                 ElasticLogger.Instance.ErrorSpecificIndexFormat(ex, $"DocumentConsumer generic data received exception: {ex.Message}, ConsumerTag {e?.ConsumerTag}", ConstantString.RABBITMQ_INDEX_FORMAT, new System.Collections.Generic.Dictionary<string, object>() { { "Data:", jsonData } });
-                if (_rabbitMqChannel != null)
-                    _rabbitMqChannel.BasicNack(e.DeliveryTag, false, false);
+                // Otomatik ack'li ya da zaten ack'lenmiş / nack'lenmiş mesaja nack atılmaz; broker kanalı 406 ile kapatır.
+                if (!AutoAck && deliveryChannel.IsOpen && delivery.TrySettle())
+                    deliveryChannel.BasicNack(e.DeliveryTag, false, false);
+            }
+            finally
+            {
+                delivery.CallbackCompleted = true;
+                _delivery.Value = null;
+                Interlocked.Decrement(ref _inFlightCount);
             }
         }
 
         protected void BasicAck(ulong deliveryTag, bool multiple)
         {
-            if (_rabbitMqChannel != null)
-                _rabbitMqChannel.BasicAck(deliveryTag, multiple);
+            // Otomatik ack'li consumer'da mesaj teslimde ack'lenmiştir; yeniden ack atılırsa broker kanalı 406 ile kapatır.
+            if (AutoAck)
+                return;
+
+            // Ack, mesajı teslim eden kanala atılır. O kanal kapandıysa mesaj kuyruğa dönmüştür, ack atılmaz.
+            // Çağrı o mesajın callback akışından gelmiyorsa güncel kanal kullanılır.
+            Delivery delivery = _delivery.Value;
+            bool ownDelivery = delivery != null && delivery.DeliveryTag == deliveryTag;
+
+            if (ownDelivery && delivery.Settled)
+            {
+                // Mesaj zaten ack'lenmiş ya da nack'lenmiş; aynı mesaja ikinci ack atılmaz.
+                // DeliveryTag her kanalda 1'den başlar: callback bitmiş ve kanal yenilenmişse çağrı bu mesaj için değil,
+                // bu akışın (ör. callback'te başlatılmış uzun ömürlü işçi) yeni kanaldaki aynı numaralı mesajı içindir; güncel kanala gider.
+                if (!delivery.CallbackCompleted || delivery.Channel == _rabbitMqChannel)
+                    return;
+
+                ownDelivery = false;
+            }
+
+            IModel channel = ownDelivery ? delivery.Channel : _rabbitMqChannel;
+            if (channel == null)
+                return;
+
+            if (!channel.IsOpen)
+            {
+                ElasticLogger.Instance.InfoSpecificIndexFormat($"Ack atılmadı: kanal kapanmış, mesaj tekrar gelecek. Queue: {_listenQueueName} DeliveryTag: {deliveryTag}", ConstantString.RABBITMQ_INDEX_FORMAT);
+                return;
+            }
+
+            // Aynı mesaja eşzamanlı gelen ikinci ack ya da nack ile yarışta yalnız biri gider.
+            if (ownDelivery && !delivery.TrySettle())
+                return;
+
+            channel.BasicAck(deliveryTag, multiple);
         }
 
         protected EventingBasicConsumer GetCurrentConsumer()
@@ -180,12 +324,39 @@ namespace DMicroservices.RabbitMq.Consumer
 
         public Task StartConsume()
         {
+            return StartConsume(null, false);
+        }
+
+        /// <summary>
+        /// Consumerı başlatır. restart true ise call edilen yer, kapatılan consumerın (closedConsumer) yerine yenisini başlatmak içindir;
+        /// kapatma sürerken consumer durdurulduysa ya da yeniden başlatıldıysa hiçbir şey yapmaz.
+        /// </summary>
+        private Task StartConsume(EventingBasicConsumer closedConsumer, bool restart)
+        {
             return Task.Run(() =>
             {
                 Debug.WriteLine($"Consumer {_listenQueueName} start requested. Status: New");
                 lock (_stateChangeLockObject)
                 {
                     Debug.WriteLine($"Consumer {_listenQueueName} start process started. Status: Pending");
+                    if (restart)
+                    {
+                        // Kapatma sürerken consumer yeniden başlatıldıysa çalışan consumera dokunulmaz.
+                        if (ConsumerListening && _eventingBasicConsumer != closedConsumer && IsConsuming())
+                            return;
+
+                        ConsumerListening = false;
+
+                        // Kapatma sürerken consumer durdurulduysa yeniden başlatılmaz.
+                        if (_dontReinitialize)
+                            return;
+                    }
+                    else
+                    {
+                        // Açıkça başlatılan consumer, kanalı koparsa yeniden bağlanır.
+                        _dontReinitialize = false;
+                    }
+
                     if (ConsumerListening)
                     {
                         Debug.WriteLine($"Consumer {_listenQueueName} start process started. Status: Already Listening");
@@ -199,6 +370,9 @@ namespace DMicroservices.RabbitMq.Consumer
                             ElasticLogger.Instance.InfoSpecificIndexFormat("Consumer QueueName was null",
                                 ConstantString.RABBITMQ_INDEX_FORMAT);
                         }
+
+                        // Önceki başlatmadan açık kalmış kanal varsa üstüne yazılmadan kapatılır.
+                        CloseChannel();
 
                         if (ExchangeContent != null)
                         {
@@ -229,9 +403,10 @@ namespace DMicroservices.RabbitMq.Consumer
                             ElasticLogger.Instance.ErrorSpecificIndexFormat(
                                    new Exception($"{args} Queue: {_listenQueueName}"), "RabbitMQ/ConsumerCancelled",
                                    ConstantString.RABBITMQ_INDEX_FORMAT);
-                            Task.Run(() => { RabbitMqChannelShutdown(); });
+                            Task.Run(() => { RabbitMqChannelShutdown(sender as EventingBasicConsumer); });
                         };
 
+                        EventingBasicConsumer channelConsumer = _eventingBasicConsumer;
                         _rabbitMqChannel.BasicConsume(_listenQueueName, AutoAck, _eventingBasicConsumer);
                         _rabbitMqChannel.ModelShutdown += (sender, args) =>
                         {
@@ -240,7 +415,7 @@ namespace DMicroservices.RabbitMq.Consumer
                                 ElasticLogger.Instance.ErrorSpecificIndexFormat(
                                     new Exception($"{args} Queue: {_listenQueueName}"), "RabbitMQ/ModelShutdown",
                                     ConstantString.RABBITMQ_INDEX_FORMAT);
-                                Task.Run(() => { RabbitMqChannelShutdown(); });
+                                Task.Run(() => { RabbitMqChannelShutdown(channelConsumer); });
                             }
                         };
 
@@ -250,7 +425,7 @@ namespace DMicroservices.RabbitMq.Consumer
                     {
                         if (!ConsumerListening)
                         {
-                            Task.Run(() => { RabbitMqChannelShutdown(); });
+                            Task.Run(() => { RabbitMqChannelShutdown(null); });
                         }
                         ElasticLogger.Instance.ErrorSpecificIndexFormat(connectionException, $"RabbitMQ Connection Exception! Queue: {_listenQueueName}", ConstantString.RABBITMQ_INDEX_FORMAT);
                     }
@@ -259,7 +434,7 @@ namespace DMicroservices.RabbitMq.Consumer
                         //try connect if not connected.
                         if (!ConsumerListening)
                         {
-                            Task.Run(() => { RabbitMqChannelShutdown(); });
+                            Task.Run(() => { RabbitMqChannelShutdown(null); });
                         }
                         ElasticLogger.Instance.ErrorSpecificIndexFormat(ex, $"RabbitMQ/RabbitmqConsumer Error! Queue: {_listenQueueName}", ConstantString.RABBITMQ_INDEX_FORMAT);
                     }
@@ -284,20 +459,79 @@ namespace DMicroservices.RabbitMq.Consumer
                 lock (_stateChangeLockObject)
                 {
                     Debug.WriteLine($"Consumer {_listenQueueName} stop process started.");
+
+                    // Consumer dinlemiyorken (yeniden bağlanma döngüsünde) de durdurma geçerlidir: döngü consumer'ı yeniden başlatmaz.
+                    _dontReinitialize = true;
+
                     if (!ConsumerListening)
                         return;
 
-                    _dontReinitialize = true;
+                    EventingBasicConsumer consumer = _eventingBasicConsumer;
 
-                    _eventingBasicConsumer.Received -= DocumentConsumerOnReceived;
+                    // Bilerek durdurulan consumerın iptal ve kanal kapanış sinyalleri kapatma / yeniden başlatma tetiklemez.
+                    _shutdownConsumer = consumer;
+
+                    // Tüketim broker'da iptal edilir; bekleme süresince broker yeni mesaj teslim etmez.
+                    CancelOnBroker(consumer);
+
+                    // Elle ack'te callback'e verilmeyen mesaj kanal kapanınca kuyruğa döner; yeni mesaj işlenmeye başlanmaz.
+                    // Otomatik ack'te teslim edilmiş mesaj kuyruğa dönmez; bekleme süresince işlenmeye devam eder.
+                    if (!AutoAck && consumer != null)
+                        consumer.Received -= DocumentConsumerOnReceived;
+
                     Thread.Sleep(TimeSpan.FromSeconds(15));
-                    _eventingBasicConsumer.OnCancel(_eventingBasicConsumer.ConsumerTags);
-                    _rabbitMqChannel?.Dispose();
-                    _rabbitMqChannel = null;
+
+                    if (consumer != null)
+                        consumer.Received -= DocumentConsumerOnReceived;
+                    CloseChannel();
                     ConsumerListening = false;
                     Debug.WriteLine($"Consumer {_listenQueueName} stop completed.");
                 }
             });
+        }
+
+        /// <summary>
+        /// Consumerın tüketimini broker'da iptal eder. Kanal kapalıysa ya da iptal hata verirse durdurma, kanal kapatılarak devam eder.
+        /// </summary>
+        private void CancelOnBroker(EventingBasicConsumer consumer)
+        {
+            IModel channel = consumer?.Model;
+            if (channel == null || !channel.IsOpen)
+                return;
+
+            foreach (string consumerTag in consumer.ConsumerTags)
+            {
+                try
+                {
+                    channel.BasicCancel(consumerTag);
+                }
+                catch (Exception e)
+                {
+                    ElasticLogger.Instance.InfoSpecificIndexFormat($"Consumer iptal edilemedi, kanal kapatılarak devam edilecek. Queue: {_listenQueueName} ConsumerTag: {consumerTag} Hata: {e.GetType().Name}: {e.Message}", ConstantString.RABBITMQ_INDEX_FORMAT);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Kanalı bilerek kapatır. Kapanışın consumer'a düşen sinyali (ConsumerCancelled) kapatma / yeniden başlatma tetiklemesin diye consumer önce işaretlenir.
+        /// </summary>
+        private void CloseChannel()
+        {
+            IModel channel = _rabbitMqChannel;
+            if (channel == null)
+                return;
+
+            _shutdownConsumer = _eventingBasicConsumer;
+            _rabbitMqChannel = null;
+            channel.Dispose();
+        }
+
+        /// <summary>
+        /// Güncel consumer broker'da tüketiyor mu: kanalı açık ve tüketimi iptal edilmemiş.
+        /// </summary>
+        private bool IsConsuming()
+        {
+            return _rabbitMqChannel is { IsOpen: true } && _eventingBasicConsumer is { IsRunning: true };
         }
 
         public string GetListenQueueName()

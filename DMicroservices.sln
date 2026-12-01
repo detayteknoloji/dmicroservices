@@ -13,6 +13,10 @@ Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "DMicroservices", "DMicroser
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DMicroservices.Utils.Tests", "DMicroservices.Utils.Tests\DMicroservices.Utils.Tests.csproj", "{49480492-5A60-4A9B-A5D9-283F1E38A8D7}"
 EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "DMicroservices.RabbitMq.UnitTests", "Tests\DMicroservices.RabbitMq.UnitTests\DMicroservices.RabbitMq.UnitTests.csproj", "{ABBA3B17-0678-4C1C-89E1-6AFDB1094D54}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "DMicroservices.RabbitMq.Integration", "Tests\DMicroservices.RabbitMq.Integration\DMicroservices.RabbitMq.Integration.csproj", "{82F20C06-53C2-4F22-B88B-71DAC8F3B41F}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -35,6 +39,14 @@ Global
 		{49480492-5A60-4A9B-A5D9-283F1E38A8D7}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{49480492-5A60-4A9B-A5D9-283F1E38A8D7}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{49480492-5A60-4A9B-A5D9-283F1E38A8D7}.Release|Any CPU.Build.0 = Release|Any CPU
+		{ABBA3B17-0678-4C1C-89E1-6AFDB1094D54}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{ABBA3B17-0678-4C1C-89E1-6AFDB1094D54}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{ABBA3B17-0678-4C1C-89E1-6AFDB1094D54}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{ABBA3B17-0678-4C1C-89E1-6AFDB1094D54}.Release|Any CPU.Build.0 = Release|Any CPU
+		{82F20C06-53C2-4F22-B88B-71DAC8F3B41F}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{82F20C06-53C2-4F22-B88B-71DAC8F3B41F}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{82F20C06-53C2-4F22-B88B-71DAC8F3B41F}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{82F20C06-53C2-4F22-B88B-71DAC8F3B41F}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -43,6 +55,8 @@ Global
 		{5F64AAD9-19EE-45EA-89C1-0B0FFEDADEAD} = {95570331-64A2-49BC-A7DB-16A83BFD6D03}
 		{ACE87BA3-02F5-49E8-8E40-BD3651CFD67A} = {95570331-64A2-49BC-A7DB-16A83BFD6D03}
 		{49480492-5A60-4A9B-A5D9-283F1E38A8D7} = {95570331-64A2-49BC-A7DB-16A83BFD6D03}
+		{ABBA3B17-0678-4C1C-89E1-6AFDB1094D54} = {95570331-64A2-49BC-A7DB-16A83BFD6D03}
+		{82F20C06-53C2-4F22-B88B-71DAC8F3B41F} = {95570331-64A2-49BC-A7DB-16A83BFD6D03}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {23652937-9489-427B-91AA-2141C0099556}
