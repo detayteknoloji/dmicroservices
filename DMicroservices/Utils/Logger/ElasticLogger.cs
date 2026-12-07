@@ -420,6 +420,12 @@ namespace DMicroservices.Utils.Logger
                 if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("HOSTNAME")))
                     loggerConfiguration.Enrich.WithProperty("PodId", Environment.GetEnvironmentVariable("HOSTNAME"));
 
+                if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KUBERNETES_NAMESPACE")))
+                    loggerConfiguration.Enrich.WithProperty("NameSpace", Environment.GetEnvironmentVariable("KUBERNETES_NAMESPACE"));
+
+                if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("KUBERNETES_NODE_NAME")))
+                    loggerConfiguration.Enrich.WithProperty("NodeName", Environment.GetEnvironmentVariable("KUBERNETES_NODE_NAME"));
+
                 logger = loggerConfiguration.CreateLogger();
             }
             catch (Exception error)
