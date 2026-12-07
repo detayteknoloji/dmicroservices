@@ -4,6 +4,8 @@ using RabbitMQ.Client;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using DMicroservices.Utils.Exceptions;
 
 namespace DMicroservices.RabbitMq.Base
@@ -34,6 +36,14 @@ namespace DMicroservices.RabbitMq.Base
         #region Properties
 
         private static readonly object _lockObj = new object();
+
+        private const int PublishChannelTryCount = 3;
+        private static readonly TimeSpan PublishChannelRetryDelay = TimeSpan.FromSeconds(1);
+
+        /// <summary>
+        /// Bir bağlantının kapanması için beklenen en uzun süre; dolunca soket doğrudan kapatılır.
+        /// </summary>
+        private static readonly TimeSpan ConnectionCloseTimeout = TimeSpan.FromSeconds(5);
 
         public IConnection Connection { get; set; }
 
@@ -70,6 +80,7 @@ namespace DMicroservices.RabbitMq.Base
                         AutomaticRecoveryEnabled = false,
                         ClientProvidedName = hostName
                     };
+                    IConnection replacedConnection = Connection;
                     Connection = connectionFactory.CreateConnection();
                     Connection.ConnectionShutdown += (sender, args) =>
                     {
@@ -78,6 +89,7 @@ namespace DMicroservices.RabbitMq.Base
                             ElasticLogger.Instance.ErrorSpecificIndexFormat(new Exception($"{args}"), "RabbitMQ/ConnectionShutdown", ConstantString.RABBITMQ_INDEX_FORMAT);
                         }
                     };
+                    CloseReplacedConnection(replacedConnection);
                     return Connection;
                 }
             }
@@ -109,11 +121,12 @@ namespace DMicroservices.RabbitMq.Base
                     {
                         Uri = new Uri(Environment.GetEnvironmentVariable("RABBITMQ_URI")),
                         AutomaticRecoveryEnabled = false,
-                        ClientProvidedName = hostName
+                        ClientProvidedName = $"{hostName}-{connectionType.ToString().ToLowerInvariant()}"
                     };
                     var connection = connectionFactory.CreateConnection();
 
-                    ConnectionList.TryAdd(connectionType, connection);
+                    // kopmuş bağlantının yerine yenisi yazılır
+                    ConnectionList[connectionType] = connection;
                     connection.ConnectionShutdown += (sender, args) =>
                     {
                         if (args.ReplyCode != 200)
@@ -121,6 +134,7 @@ namespace DMicroservices.RabbitMq.Base
                             ElasticLogger.Instance.ErrorSpecificIndexFormat(new Exception($"{args}"), "RabbitMQ/ConnectionShutdown", ConstantString.RABBITMQ_INDEX_FORMAT);
                         }
                     };
+                    CloseReplacedConnection(connectionObjectInner);
                     return connection;
                 }
             }
@@ -138,7 +152,7 @@ namespace DMicroservices.RabbitMq.Base
         /// <returns></returns>
         public IModel GetChannel(string queueName, bool durable = true, bool autoDelete = false)
         {
-            IModel channel;
+            IModel channel = null;
             IConnection connection = GetConnection();
             try
             {
@@ -147,8 +161,17 @@ namespace DMicroservices.RabbitMq.Base
             }
             catch
             {
+                channel?.Dispose();
                 channel = connection.CreateModel();
-                channel.QueueDeclare(queueName, durable, false, autoDelete, null);
+                try
+                {
+                    channel.QueueDeclare(queueName, durable, false, autoDelete, null);
+                }
+                catch
+                {
+                    channel.Dispose();
+                    throw;
+                }
             }
 
             return channel;
@@ -160,7 +183,7 @@ namespace DMicroservices.RabbitMq.Base
         /// <returns></returns>
         public IModel GetChannel(string queueName, byte maxPriority, bool durable = true, bool autoDelete = false)
         {
-            IModel channel;
+            IModel channel = null;
 
             IConnection connection = GetConnection();
 
@@ -171,15 +194,139 @@ namespace DMicroservices.RabbitMq.Base
             }
             catch
             {
+                channel?.Dispose();
                 channel = connection.CreateModel();
-                channel.QueueDeclare(queueName, durable, false, autoDelete, new Dictionary<string, object>()
+                try
                 {
-                    {"x-max-priority", maxPriority}
-                });
+                    channel.QueueDeclare(queueName, durable, false, autoDelete, new Dictionary<string, object>()
+                    {
+                        {"x-max-priority", maxPriority}
+                    });
+                }
+                catch
+                {
+                    channel.Dispose();
+                    throw;
+                }
             }
 
             return channel;
         }
+
+        /// <summary>
+        /// Publish bağlantısını döner. Publish kanalları consumerların bağlantısından ayrı bir bağlantıdan açılır.
+        /// </summary>
+        /// <returns></returns>
+        private IConnection GetPublishConnection()
+        {
+            IConnection connection = GetConnection(ConnectionType.PUBLISH);
+            if (connection == null)
+                throw new RabbitMqConnectionException();
+
+            return connection;
+        }
+
+        /// <summary>
+        /// Publish kanalı açılamazsa tekrar dener; başarısız denemeyi loglar ve denemeler arasında bekler.
+        /// Yalnızca kanal açma tekrar denenir; mesaj yazıldıktan sonraki hata tekrar denenmez, mesaj iki kez gitmesin.
+        /// </summary>
+        /// <returns></returns>
+        private IModel TryGetPublishChannel(string queueName, Func<IModel> getChannel)
+        {
+            for (int tryCount = 1; ; tryCount++)
+            {
+                try
+                {
+                    return getChannel();
+                }
+                catch (Exception ex) when (tryCount < PublishChannelTryCount)
+                {
+                    ElasticLogger.Instance.InfoSpecificIndexFormat($"Publish kanalı açılamadı, tekrar denenecek. Deneme: {tryCount}/{PublishChannelTryCount} Queue: {queueName} Hata: {ex.GetType().Name}: {ex.Message}", ConstantString.RABBITMQ_INDEX_FORMAT);
+                    Thread.Sleep(PublishChannelRetryDelay);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Publish bağlantısından channel oluşturup döner
+        /// </summary>
+        /// <returns></returns>
+        public IModel GetPublishChannel()
+        {
+            return TryGetPublishChannel(null, () => GetPublishConnection().CreateModel());
+        }
+
+        /// <summary>
+        /// Publish bağlantısından channel oluşturup döner
+        /// </summary>
+        /// <returns></returns>
+        public IModel GetPublishChannel(string queueName, bool durable = true, bool autoDelete = false)
+        {
+            return TryGetPublishChannel(queueName, () =>
+            {
+                IModel channel = null;
+                IConnection connection = GetPublishConnection();
+                try
+                {
+                    channel = connection.CreateModel();
+                    channel.QueueDeclarePassive(queueName);
+                }
+                catch
+                {
+                    channel?.Dispose();
+                    channel = connection.CreateModel();
+                    try
+                    {
+                        channel.QueueDeclare(queueName, durable, false, autoDelete, null);
+                    }
+                    catch
+                    {
+                        channel.Dispose();
+                        throw;
+                    }
+                }
+
+                return channel;
+            });
+        }
+
+        /// <summary>
+        /// Publish bağlantısından channel oluşturup döner
+        /// </summary>
+        /// <returns></returns>
+        public IModel GetPublishChannel(string queueName, byte maxPriority, bool durable = true, bool autoDelete = false)
+        {
+            return TryGetPublishChannel(queueName, () =>
+            {
+                IModel channel = null;
+                IConnection connection = GetPublishConnection();
+                try
+                {
+                    channel = connection.CreateModel();
+                    channel.QueueDeclarePassive(queueName);
+                }
+                catch
+                {
+                    channel?.Dispose();
+                    channel = connection.CreateModel();
+                    try
+                    {
+                        channel.QueueDeclare(queueName, durable, false, autoDelete, new Dictionary<string, object>()
+                        {
+                            {"x-max-priority", maxPriority}
+                        });
+                    }
+                    catch
+                    {
+                        channel.Dispose();
+                        throw;
+                    }
+                }
+
+                return channel;
+            });
+        }
+
         /// <summary>
         /// Exchange Channel oluşturup döner
         /// </summary>
@@ -188,10 +335,66 @@ namespace DMicroservices.RabbitMq.Base
         {
             IConnection connection = GetConnection();
             IModel channel = connection.CreateModel();
-            channel.ExchangeDeclare(exchangeContent.ExchangeName, exchangeContent.ExchangeType);
-            channel.QueueDeclare(queueName, durable, false, autoDelete);
-            channel.QueueBind(queueName, exchangeContent.ExchangeName, exchangeContent.RoutingKey, exchangeContent.Headers);
+            try
+            {
+                channel.ExchangeDeclare(exchangeContent.ExchangeName, exchangeContent.ExchangeType);
+                channel.QueueDeclare(queueName, durable, false, autoDelete);
+                channel.QueueBind(queueName, exchangeContent.ExchangeName, exchangeContent.RoutingKey, exchangeContent.Headers);
+            }
+            catch
+            {
+                channel.Dispose();
+                throw;
+            }
+
             return channel;
+        }
+
+        /// <summary>
+        /// Consumer ve publish bağlantılarını kapatır. Uygulama kapanırken, consumer'lar durdurulduktan sonra çağrılır;
+        /// durdurulmamış consumer bağlantının kapandığını görüp yeniden bağlanır.
+        /// Sonradan gelen GetConnection / GetChannel / GetPublishChannel çağrısı yeni bağlantı açar.
+        /// </summary>
+        public void CloseConnections()
+        {
+            var connections = new List<IConnection>();
+            lock (_lockObj)
+            {
+                if (Connection != null)
+                    connections.Add(Connection);
+                connections.AddRange(ConnectionList.Values);
+            }
+
+            // Kapatma brokerın yanıtını bekler; bağlantı kilidi tutulmadan yapılır.
+            foreach (IConnection connection in connections)
+                AbortConnection(connection);
+        }
+
+        /// <summary>
+        /// Yerine yenisi açılan kopuk bağlantıyı kapatır. Yeni bağlantıyı bekleyenleri geciktirmesin diye arka planda yapılır.
+        /// </summary>
+        private static void CloseReplacedConnection(IConnection connection)
+        {
+            if (connection == null)
+                return;
+
+            Task.Run(() => AbortConnection(connection));
+        }
+
+        /// <summary>
+        /// Bağlantıyı süre sınırıyla kapatır; süre dolarsa soket doğrudan kapatılır.
+        /// Dispose çağrılmaz: Dispose süre sınırı olmadan bağlantının iç döngüsünü bekler, o döngü de çalışan consumer callbackleri bitene kadar dönmez.
+        /// </summary>
+        private static void AbortConnection(IConnection connection)
+        {
+            try
+            {
+                connection.Abort(ConnectionCloseTimeout);
+            }
+            catch (Exception ex)
+            {
+                ElasticLogger.Instance.InfoSpecificIndexFormat($"RabbitMQ bağlantısı kapatılamadı. Hata: {ex.GetType().Name}: {ex.Message}", ConstantString.RABBITMQ_INDEX_FORMAT);
+            }
         }
 
         #endregion

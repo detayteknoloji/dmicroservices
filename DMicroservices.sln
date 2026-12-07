@@ -21,6 +21,10 @@ Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "DMicroservices.Elastic.Tls.
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DMicroservices.Redis.Compatibility", "Tests\DMicroservices.Redis.Compatibility\DMicroservices.Redis.Compatibility.csproj", "{9BA2836E-1BBF-493C-8D51-18FF5DFC5417}"
 EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "DMicroservices.RabbitMq.UnitTests", "Tests\DMicroservices.RabbitMq.UnitTests\DMicroservices.RabbitMq.UnitTests.csproj", "{ABBA3B17-0678-4C1C-89E1-6AFDB1094D54}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "DMicroservices.RabbitMq.Integration", "Tests\DMicroservices.RabbitMq.Integration\DMicroservices.RabbitMq.Integration.csproj", "{82F20C06-53C2-4F22-B88B-71DAC8F3B41F}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -59,6 +63,14 @@ Global
 		{9BA2836E-1BBF-493C-8D51-18FF5DFC5417}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{9BA2836E-1BBF-493C-8D51-18FF5DFC5417}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{9BA2836E-1BBF-493C-8D51-18FF5DFC5417}.Release|Any CPU.Build.0 = Release|Any CPU
+		{ABBA3B17-0678-4C1C-89E1-6AFDB1094D54}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{ABBA3B17-0678-4C1C-89E1-6AFDB1094D54}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{ABBA3B17-0678-4C1C-89E1-6AFDB1094D54}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{ABBA3B17-0678-4C1C-89E1-6AFDB1094D54}.Release|Any CPU.Build.0 = Release|Any CPU
+		{82F20C06-53C2-4F22-B88B-71DAC8F3B41F}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{82F20C06-53C2-4F22-B88B-71DAC8F3B41F}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{82F20C06-53C2-4F22-B88B-71DAC8F3B41F}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{82F20C06-53C2-4F22-B88B-71DAC8F3B41F}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -71,6 +83,8 @@ Global
 		{D1CB760E-9663-4973-8CC5-A1936C599203} = {95570331-64A2-49BC-A7DB-16A83BFD6D03}
 		{8E7F1259-B053-43BA-8E5C-23EECEA8B074} = {95570331-64A2-49BC-A7DB-16A83BFD6D03}
 		{9BA2836E-1BBF-493C-8D51-18FF5DFC5417} = {95570331-64A2-49BC-A7DB-16A83BFD6D03}
+		{ABBA3B17-0678-4C1C-89E1-6AFDB1094D54} = {95570331-64A2-49BC-A7DB-16A83BFD6D03}
+		{82F20C06-53C2-4F22-B88B-71DAC8F3B41F} = {95570331-64A2-49BC-A7DB-16A83BFD6D03}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {23652937-9489-427B-91AA-2141C0099556}
